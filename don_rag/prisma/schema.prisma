@@ -1,0 +1,375 @@
+// =============================================================================
+// APP SCHEMA v2 — NEW WEBSITE DESIGN (not a copy of the legacy tables).
+// NO MIGRATION HAS BEEN CREATED OR RUN. For review first.
+//
+// Inputs : ChatGPT's Donation_App_Schema_Design.md (reviewed, simplified),
+//          the 9 screenshots of the old "Dengi Automation Software",
+//          the legacy inventory/mapping draft.
+// Rules  : * App tables are independent of SQL Server IDs. Every imported entity
+//            carries `legacy*Id` + `legacyFields` (raw values kept verbatim) so the
+//            later migration loses nothing, even if a column mapping turns out wrong.
+//          * Which old use1–use5/nimitakaran column feeds which dropdown is NOT
+//            decided here. Dropdowns are generic MasterValue rows (by kind);
+//            the migration script decides the mapping later.
+//          * Receipt numbers are NOT unique (legacy has duplicates; new rule pending).
+//          * Phone/PAN live in a separate table (DonorPrivate).
+//          * Use DATABASE_URL=...?schema=donation_app so tables land in the
+//            `donation_app` schema (legacy_staging etc. stay untouched).
+//          * Search "ASSUMPTION" / "UNRESOLVED" for every open point.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------- enums ---------------------------------------
+
+enum UserRole {
+  ADMIN
+  STAFF
+  VIEWER
+}
+
+enum PaymentMethod {
+  CASH
+  CHEQUE
+  UNKNOWN // only for imported records: the old DB has no payment-mode column
+}
+
+// ASSUMPTION: no DRAFT state. The old software simply saves a receipt; a draft
+// workflow would add complexity for the office. Receipts are never deleted, only voided.
+enum ReceiptStatus {
+  ISSUED
+  VOIDED
+}
+
+// One kind per visible old dropdown. Named by the on-screen label, NOT by legacy column.
+enum MasterKind {
+  BRANCH               // शाखा
+  CITY                 // गाव
+  STATE                // राज्य
+  DONATION_TYPE        // देणगी प्रकार
+  DONATION_UTILISATION // देणगी विनियोग
+  DONATION_REASON      // कारण
+  DONATION_FORM        // देणगी स्वरूप
+  SWEET_ITEM           // मिष्टान्न
+  FOOD_GOODS_ITEM      // अन्नपदार्थ किंवा वस्तू
+}
+
+// ------------------------------ users & audit --------------------------------
+
+// ASSUMPTION: roles are a code enum + permission map (src/lib/permissions.js), not
+// roles/permissions/role_permissions tables, and Auth.js uses Credentials + JWT, so
+// no auth_accounts/sessions/verification tables. Per-user flags cover exceptions.
+model AppUser {
+  id                Int       @id @default(autoincrement())
+  username          String    @unique
+  displayName       String    @map("display_name")
+  passwordHash      String    @map("password_hash") // bcrypt only
+  role              UserRole  @default(VIEWER)
+  canViewSensitive  Boolean   @default(false) @map("can_view_sensitive") // donor phone / PAN
+  canExport         Boolean   @default(false) @map("can_export")
+  isActive          Boolean   @default(true) @map("is_active")
+  mustChangePassword Boolean  @default(true) @map("must_change_password")
+  failedLoginCount  Int       @default(0) @map("failed_login_count")
+  lockedUntil       DateTime? @map("locked_until") @db.Timestamptz(3)
+  lastLoginAt       DateTime? @map("last_login_at") @db.Timestamptz(3)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  auditEntries AuditLog[]
+
+  @@map("app_user")
+}
+
+// ASSUMPTION: `changes` holds {field: [old, new]} for non-sensitive fields (amounts,
+// dates, dropdowns). Phone/PAN/passwords are recorded as "changed" only, never values.
+// UNRESOLVED: final audit requirements (retention, which screens) are not decided.
+model AuditLog {
+  id         Int      @id @default(autoincrement())
+  at         DateTime @default(now()) @db.Timestamptz(3)
+  actorId    Int?     @map("actor_id")
+  actorName  String?  @map("actor_name") // snapshot, survives user deactivation
+  action     String // e.g. "donation.create", "donation.void" — vocabulary not final
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  changes    Json?
+  ip         String?
+
+  actor AppUser? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([at])
+  @@index([actorId])
+  @@map("audit_log")
+}
+
+// Institution name, currency code, receipt header text … editable by Admin.
+// ASSUMPTION: currency is a setting (default INR, unconfirmed), not a per-row column.
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("app_setting")
+}
+
+// ------------------------------- master data ---------------------------------
+
+// ONE table for all dropdown masters (the old menu has a single "Add and Delete
+// Master" screen). Starts EMPTY in real databases; filled from verified legacy values.
+// ASSUMPTION: "delete" in the UI = deactivate when the value is in use (isActive=false),
+// and rename is Admin-only — old receipts reference the row by id, so history is safe.
+// App code must check that a referenced row has the right `kind` (the DB cannot).
+model MasterValue {
+  id          Int        @id @default(autoincrement())
+  kind        MasterKind
+  label       String // Unicode Marathi shown in the UI
+  labelEn     String?    @map("label_en")
+  sortOrder   Int        @default(0) @map("sort_order")
+  isActive    Boolean    @default(true) @map("is_active")
+  isDefault   Boolean    @default(false) @map("is_default") // pre-selected on forms (one per kind; enforced in SQL)
+  // Migration traceability: which legacy lookup and the raw (possibly legacy-font) text.
+  legacySource String?   @map("legacy_source") // e.g. "use3"
+  legacyRaw    String?   @map("legacy_raw")
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  donorCities           Donor[]            @relation("DonorCity")
+  donorStates           Donor[]            @relation("DonorState")
+  donationsByBranch     Donation[]         @relation("DonationBranch")
+  donationsByType       Donation[]         @relation("DonationType")
+  donationsByUtilisation Donation[]        @relation("DonationUtilisation")
+  donationsByReason     Donation[]         @relation("DonationReason")
+  donationsByForm       Donation[]         @relation("DonationForm")
+  donationsBySweet      Donation[]         @relation("DonationSweet")
+  donationsByFoodGoods  Donation[]         @relation("DonationFoodGoods")
+
+  @@unique([kind, label])
+  @@index([kind, isActive, sortOrder])
+  @@map("master_value")
+}
+
+// --------------------------------- donors ------------------------------------
+
+model Donor {
+  id          Int      @id @default(autoincrement())
+  firstName   String   @map("first_name") // पहिल नाव
+  middleName  String?  @map("middle_name") // screen label: वडीलांचे नाव (father's name)
+  // ASSUMPTION: surname optional (institutions/trusts as donors). Legacy: NOT NULL but may be blank.
+  lastName    String?  @map("last_name") // आडनाव
+  address     String? // पत्ता
+  cityId      Int?     @map("city_id") // गाव (form default पुणे via MasterValue.isDefault)
+  stateId     Int?     @map("state_id") // राज्य (default महाराष्ट्र)
+  pincode     String? // text, not numeric
+  nimitta     String? // निमित्त: donor-level text, shown read-only on the receipt screen. Meaning unconfirmed.
+  // ASSUMPTION: maintained by the app: NFC-normalised "first middle last", lower-cased,
+  // single-spaced. Basis for fast Marathi/English name search (trigram index in SQL file).
+  searchText  String   @default("") @map("search_text")
+  isArchived  Boolean  @default(false) @map("is_archived") // never physically deleted
+  // UNRESOLVED: merge rules pending. Column only reserves the idea (duplicate → survivor).
+  mergedIntoId Int?    @map("merged_into_id")
+  legacyDonorId BigInt? @unique @map("legacy_donor_id")
+  legacyFields  Json?   @map("legacy_fields") // raw: photo ref, rmk, nimita as stored
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdById Int?     @map("created_by_id")
+  updatedById Int?     @map("updated_by_id")
+
+  city       MasterValue? @relation("DonorCity", fields: [cityId], references: [id], onDelete: Restrict)
+  state      MasterValue? @relation("DonorState", fields: [stateId], references: [id], onDelete: Restrict)
+  mergedInto Donor?       @relation("DonorMerge", fields: [mergedIntoId], references: [id], onDelete: Restrict)
+  mergedFrom Donor[]      @relation("DonorMerge")
+  private    DonorPrivate?
+  donations  Donation[]
+  materialDonations MaterialDonation[]
+
+  @@index([lastName, firstName])
+  @@index([searchText])
+  @@index([searchText(ops: raw("gin_trgm_ops"))], type: Gin, map: "donor_search_text_trgm")
+  @@index([isArchived])
+  @@index([pincode])
+  @@map("donor")
+}
+
+// Phone + PAN, deliberately a separate table: ordinary donor lists/searches never
+// select it, and every read requires `sensitive:view` checked on the server.
+// ASSUMPTION: PAN is encrypted by the app (AES-256-GCM, key from env, never in DB)
+// before saving; `panLast4` allows masked display. Phone is stored as typed (digits).
+// UNRESOLVED: retention period for PAN; whether staff may see masked phone.
+model DonorPrivate {
+  donorId      Int      @id @map("donor_id")
+  phone        String?
+  panEncrypted String?  @map("pan_encrypted")
+  panLast4     String?  @map("pan_last4") @db.VarChar(4)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  updatedById  Int?     @map("updated_by_id")
+
+  donor Donor @relation(fields: [donorId], references: [id], onDelete: Cascade)
+
+  @@map("donor_private")
+}
+
+// ------------------------- cash/cheque donation receipts ---------------------
+
+// The old "Pavti" screen. One row = one receipt (as in the legacy `maintable`).
+model Donation {
+  id             Int           @id @default(autoincrement())
+  status         ReceiptStatus @default(ISSUED)
+  // ASSUMPTION: NOT unique. UNRESOLVED: numbering rule for new receipts (per year/branch/series?).
+  // Until decided the form takes the number typed by the clerk. Compare trimmed values.
+  receiptNumber  String        @map("receipt_number")
+  receiptDate    DateTime      @map("receipt_date") @db.Date
+  accountingDate DateTime?     @map("accounting_date") @db.Date // screen: "Acc Date"
+  donorId        Int           @map("donor_id")
+  // ASSUMPTION: rupees, no paise in legacy data (bigint). numeric(14,2) never floating point.
+  amount         Decimal       @db.Decimal(14, 2)
+  paymentMethod  PaymentMethod @map("payment_method") // ByCash / ByCheque; required for new entries
+  // ASSUMPTION (my addition, not in the old software): optional cheque no./reference. Drop if unwanted.
+  paymentReference String?     @map("payment_reference")
+
+  branchId        Int? @map("branch_id") // शाखा
+  donationTypeId  Int? @map("donation_type_id") // देणगी प्रकार
+  utilisationId   Int? @map("utilisation_id") // देणगी विनियोग
+  reasonId        Int? @map("reason_id") // कारण
+  donationFormId  Int? @map("donation_form_id") // देणगी स्वरूप
+  sweetItemId     Int? @map("sweet_item_id") // मिष्टान्न
+  foodGoodsItemId Int? @map("food_goods_item_id") // अन्नपदार्थ किंवा वस्तू
+
+  // UNRESOLVED mapping to legacy `usedate1` (probable). The "विनियोग" checkbox = date is set.
+  utilisationDate DateTime? @map("utilisation_date") @db.Date
+  // तिथी: the old screen has 4 dropdowns (month, शुद्ध/वद्य, +2 not yet seen) but the legacy DB
+  // has ONE text column. `tithiText` = what is shown/searched; `tithiParts` = the dropdown
+  // selections as an array. UNRESOLVED: meaning of dropdowns 3 and 4.
+  tithiText  String? @map("tithi_text")
+  tithiParts Json?   @map("tithi_parts")
+  remarks    String?
+
+  voidedAt     DateTime? @map("voided_at") @db.Timestamptz(3)
+  voidedById   Int?      @map("voided_by_id")
+  voidReason   String?   @map("void_reason")
+
+  legacyReceiptId BigInt? @unique @map("legacy_receipt_id")
+  // Raw legacy values kept verbatim at import: use1..use5, nimitakaran, shakha, tithi,
+  // usedate1, accdate, rmk, reciptno. Lets the mapping be re-derived if it was wrong.
+  legacyFields    Json?   @map("legacy_fields")
+
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdById Int?     @map("created_by_id")
+  updatedById Int?     @map("updated_by_id")
+
+  donor         Donor        @relation(fields: [donorId], references: [id], onDelete: Restrict)
+  branch        MasterValue? @relation("DonationBranch", fields: [branchId], references: [id], onDelete: Restrict)
+  donationType  MasterValue? @relation("DonationType", fields: [donationTypeId], references: [id], onDelete: Restrict)
+  utilisation   MasterValue? @relation("DonationUtilisation", fields: [utilisationId], references: [id], onDelete: Restrict)
+  reason        MasterValue? @relation("DonationReason", fields: [reasonId], references: [id], onDelete: Restrict)
+  donationForm  MasterValue? @relation("DonationForm", fields: [donationFormId], references: [id], onDelete: Restrict)
+  sweetItem     MasterValue? @relation("DonationSweet", fields: [sweetItemId], references: [id], onDelete: Restrict)
+  foodGoodsItem MasterValue? @relation("DonationFoodGoods", fields: [foodGoodsItemId], references: [id], onDelete: Restrict)
+
+  @@index([receiptNumber])
+  @@index([receiptDate])
+  @@index([accountingDate])
+  @@index([donorId])
+  @@index([branchId, receiptDate])
+  @@index([status])
+  @@index([tithiText])
+  @@map("donation")
+}
+
+// ------------------------- vastu / material donations (VastuRup) -------------
+
+// Legacy `vastu` has six free-text category columns on one row. New model: header +
+// item lines. Original columns are preserved in `legacyFields` before conversion.
+model MaterialDonation {
+  id            Int           @id @default(autoincrement())
+  status        ReceiptStatus @default(ISSUED)
+  receiptNumber String        @map("receipt_number") // NOT unique (legacy has duplicates)
+  receiptDate   DateTime      @map("receipt_date") @db.Date
+  donorId       Int           @map("donor_id")
+  // UNRESOLVED: what legacy `vastu.amount` means (value of goods? cash?) and its unit.
+  amount        Decimal?      @db.Decimal(14, 2)
+  note          String?
+  remarks       String?
+  voidedAt      DateTime?     @map("voided_at") @db.Timestamptz(3)
+  voidedById    Int?          @map("voided_by_id")
+  voidReason    String?       @map("void_reason")
+  legacyVastuId BigInt?       @unique @map("legacy_vastu_id")
+  legacyFields  Json?         @map("legacy_fields") // book, extra, food, foodgrain, furniture, kapde, note, rmk
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdById   Int?          @map("created_by_id")
+  updatedById   Int?          @map("updated_by_id")
+
+  donor Donor                  @relation(fields: [donorId], references: [id], onDelete: Restrict)
+  items MaterialDonationItem[]
+
+  @@index([receiptNumber])
+  @@index([receiptDate])
+  @@index([donorId])
+  @@map("material_donation")
+}
+
+model MaterialDonationItem {
+  id                 Int    @id @default(autoincrement())
+  materialDonationId Int    @map("material_donation_id")
+  // UNRESOLVED: category list. Plain text on purpose (not an enum). Migration uses the old
+  // column name as category: book, food, foodgrain, furniture, kapde; `extra` stays "extra"
+  // until its meaning is known.
+  category           String
+  description        String
+  sortOrder          Int    @default(0) @map("sort_order")
+
+  materialDonation MaterialDonation @relation(fields: [materialDonationId], references: [id], onDelete: Cascade)
+
+  @@index([materialDonationId])
+  @@map("material_donation_item")
+}
+
+// --------------------------- photo catalogue & files -------------------------
+
+// Files themselves live OUTSIDE PostgreSQL (disk/object storage); only metadata here.
+model MediaAsset {
+  id           Int      @id @default(autoincrement())
+  storageKey   String   @unique @map("storage_key") // protected path/key, never a public URL
+  originalName String   @map("original_name")
+  mimeType     String?  @map("mime_type")
+  sizeBytes    BigInt?  @map("size_bytes")
+  sha256       String?
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById  Int?     @map("created_by_id")
+
+  photos PhotoCatalogEntry[]
+
+  @@map("media_asset")
+}
+
+// Legacy `photo` table. Independent catalogue: no donor link was proven in the old DB.
+// UNRESOLVED: purpose of the Photo module (it is a top-level menu in the old software).
+model PhotoCatalogEntry {
+  id           Int       @id @default(autoincrement())
+  photoNo      String    @unique @map("photo_no") // legacy had a unique index on photono
+  photoType    String    @map("photo_type")
+  useDate      DateTime? @map("use_date") @db.Date
+  tithiText    String?   @map("tithi_text")
+  remarks      String?
+  name         String?
+  mediaAssetId Int?      @map("media_asset_id")
+  legacyPhotoId BigInt?  @unique @map("legacy_photo_id")
+  legacyFields Json?     @map("legacy_fields")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdById  Int?      @map("created_by_id")
+
+  mediaAsset MediaAsset? @relation(fields: [mediaAssetId], references: [id], onDelete: SetNull)
+
+  @@index([name])
+  @@index([useDate])
+  @@map("photo_catalog_entry")
+}

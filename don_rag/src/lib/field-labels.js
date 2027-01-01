@@ -1,0 +1,27 @@
+export const DONOR_LABELS = {
+    firstName: { mr: "पहिल नाव", en: "First name", status: "seen" },
+    middleName: { mr: "वडीलांचे नाव", en: "Father's name", status: "seen" },
+    lastName: { mr: "आडनाव", en: "Surname", status: "seen" },
+    address: { mr: "पत्ता", en: "Address", status: "seen" },
+    city: { mr: "गाव", en: "Village / city", status: "seen" },
+    state: { mr: "राज्य", en: "State", status: "seen" },
+    pincode: { mr: "पिनकोड", en: "PIN code", status: "seen" },
+    phone: { mr: "फोन नंबर", en: "Phone", status: "seen" },
+    nimitta: { mr: "निमित", en: "Nimitta", status: "provisional" },
+};
+export const DONATION_LABELS = {
+    receiptNumber: { mr: "पावती क्रमांक", en: "Receipt no.", status: "seen" },
+    receiptDate: { mr: "पावती दिनांक", en: "Receipt date", status: "provisional" },
+    accountingDate: { mr: "Acc Date", en: "Accounting date", status: "seen" },
+    branch: { mr: "शाखा", en: "Branch", status: "seen" },
+    donationType: { mr: "देणगी प्रकार", en: "Donation type", status: "seen" },
+    utilisation: { mr: "देणगी विनियोग", en: "Donation utilisation", status: "seen" },
+    reason: { mr: "कारण", en: "Reason", status: "seen" },
+    donationForm: { mr: "देणगी स्वरूप", en: "Donation form", status: "seen" },
+    sweetItem: { mr: "मिष्टान्न", en: "Sweet dish", status: "seen" },
+    foodGoodsItem: { mr: "अन्नपदार्थ किंवा वस्तू", en: "Food item or goods", status: "seen" },
+    utilisationDate: { mr: "विनियोग दिनांक", en: "Utilisation date", status: "seen" },
+    tithi: { mr: "तिथी", en: "Tithi", status: "seen" },
+    amount: { mr: "रक्कम", en: "Amount", status: "seen" },
+    paymentMethod: { mr: "ByCash / ByCheque", en: "Payment method", status: "seen" },
+};
